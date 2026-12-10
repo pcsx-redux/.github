@@ -1,0 +1,156 @@
+name: Duplicate check
+
+# Reusable, advisory: reports jscpd clones that a pull request introduces on the
+# lines it adds. It never fails the calling workflow. The caller's .jscpd.json
+# (repository root) supplies the ignore list and thresholds.
+
+on:
+  workflow_call:
+    inputs:
+      jscpd-version:
+        type: string
+        default: "4.3.0"
+      min-tokens:
+        type: number
+        default: 70
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  dup-check:
+    if: github.event_name == 'pull_request' || github.event_name == 'pull_request_target'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    continue-on-error: true
+    steps:
+      - name: Check out head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: head
+          fetch-depth: 0
+          submodules: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Cache jscpd
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: jscpd-${{ inputs.jscpd-version }}
+      - name: Base worktree and diff
+        working-directory: head
+        run: |
+          base=$(git merge-base HEAD ${{ github.event.pull_request.base.sha }})
+          git worktree add -q ../base "$base"
+          git diff -U0 --no-color "$base" HEAD > ../pr.diff
+      - name: Run jscpd on base and head
+        run: |
+          for side in base head; do
+            ( cd $side && npx -y jscpd@${{ inputs.jscpd-version }} --min-tokens ${{ inputs.min-tokens }} \
+                --reporters json --output ../report-$side --gitignore --silent . ) || true
+          done
+      - name: Report new clones
+        run: |
+          python3 - report-base/jscpd-report.json report-head/jscpd-report.json pr.diff comment.md <<'PY'
+          #!/usr/bin/env python3
+          """Report jscpd clones in HEAD that are new relative to BASE and touch lines the PR added.
+
+          usage: new-clones.py BASE_REPORT HEAD_REPORT DIFF_FILE OUT_MD
+          Exit status is always 0: the check is advisory.
+          """
+          import hashlib, json, re, sys
+
+          def load(path):
+              try:
+                  with open(path) as f:
+                      return json.load(f).get("duplicates", [])
+              except (OSError, ValueError):
+                  return None
+
+          def rel(name):
+              return name[2:] if name.startswith("./") else name
+
+          def key(dup):
+              # A clone is identified by its normalised fragment text, not by position, so an
+              # unrelated edit that shifts line numbers does not make an old clone look new.
+              frag = re.sub(r"\s+", " ", dup.get("fragment", "")).strip()
+              return hashlib.sha1(frag.encode()).hexdigest()
+
+          def added_lines(diff_path):
+              added, cur = {}, None
+              with open(diff_path, errors="replace") as f:
+                  for line in f:
+                      if line.startswith("+++ "):
+                          p = line[4:].strip()
+                          cur = None if p == "/dev/null" else (p[2:] if p.startswith("b/") else p)
+                      elif line.startswith("@@") and cur:
+                          m = re.search(r"\+(\d+)(?:,(\d+))?", line)
+                          start, count = int(m.group(1)), int(m.group(2) or 1)
+                          if count:
+                              added.setdefault(cur, []).append((start, start + count - 1))
+              return added
+
+          def touches(frag, added):
+              for a, b in added.get(rel(frag["name"]), []):
+                  if a <= frag["end"] and b >= frag["start"]:
+                      return True
+              return False
+
+          def main():
+              base_path, head_path, diff_path, out_path = sys.argv[1:5]
+              head = load(head_path)
+              if head is None:
+                  print("::warning::duplicate check: no jscpd report for the PR head")
+                  return
+              base = load(base_path) or []
+              old = {key(d) for d in base}
+              added = added_lines(diff_path)
+              new = [d for d in head
+                     if key(d) not in old and (touches(d["firstFile"], added) or touches(d["secondFile"], added))]
+              new.sort(key=lambda d: -d["lines"])
+              rows = []
+              for d in new:
+                  a, b = d["firstFile"], d["secondFile"]
+                  if not touches(a, added):
+                      a, b = b, a
+                  an, bn = rel(a["name"]), rel(b["name"])
+                  rows.append(f"| {d['lines']} | `{an}:{a['start']}-{a['end']}` | `{bn}:{b['start']}-{b['end']}` |")
+                  for f, o, on in ((a, b, bn), (b, a, an)):
+                      if touches(f, added):
+                          print(f"::warning file={rel(f['name'])},line={f['start']},endLine={f['end']},"
+                                f"title=Duplicated code::{d['lines']} lines also at {on}:{o['start']}-{o['end']}")
+                          break
+              with open(out_path, "w") as f:
+                  f.write("<!-- dup-check -->\n")
+                  if rows:
+                      f.write(f"**Duplicate check:** this PR adds {len(rows)} new duplicated block(s). "
+                              "Advisory only; consider factoring them.\n\n"
+                              "| lines | here | also at |\n|---:|---|---|\n" + "\n".join(rows[:30]) + "\n")
+                      if len(rows) > 30:
+                          f.write(f"\n{len(rows) - 30} more not shown.\n")
+                  else:
+                      f.write("**Duplicate check:** no new duplicated blocks in the changed lines.\n")
+              print(f"new clones touching changed lines: {len(rows)} (head total {len(head)}, base total {len(base)})")
+
+          if __name__ == "__main__":
+              main()
+          PY
+          cat comment.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Post or update the PR comment
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          id=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
+                 --jq '.[] | select(.body | startswith("<!-- dup-check -->")) | .id' | head -n 1)
+          new=$(grep -c '^| [0-9]' comment.md || true)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$id" -F body=@comment.md > /dev/null
+          elif [ "$new" -gt 0 ]; then
+            gh api "repos/$REPO/issues/$PR/comments" -F body=@comment.md > /dev/null
+          fi
