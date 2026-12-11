@@ -13,6 +13,12 @@ on:
       min-tokens:
         type: number
         default: 70
+      max-lines:
+        type: number
+        default: 50000
+      max-size:
+        type: string
+        default: 2mb
 
 permissions:
   contents: read
@@ -50,6 +56,7 @@ jobs:
         run: |
           for side in base head; do
             ( cd $side && npx -y jscpd@${{ inputs.jscpd-version }} --min-tokens ${{ inputs.min-tokens }} \
+                --max-lines ${{ inputs.max-lines }} --max-size ${{ inputs.max-size }} \
                 --reporters json --output ../report-$side --gitignore --silent . ) || true
           done
       - name: Report new clones
