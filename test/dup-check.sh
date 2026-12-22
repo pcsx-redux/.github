@@ -42,7 +42,7 @@ expect() { # expect <case> <new> <same edit in both>
     rm -rf "$work/pr"; mkdir -p "$work/pr/head" "$work/pr/base"
     git archive HEAD | tar x -C "$work/pr/head"
     git archive "$base" | tar x -C "$work/pr/base"
-    git diff -U0 --no-color "$base" HEAD > "$work/pr/pr.diff"
+    git -c core.quotePath=false diff -U0 --no-color "$base" HEAD > "$work/pr/pr.diff"
     (cd "$work/pr"; python3 ../check.py head base pr.diff c.md $JSCPD --min-tokens 70 > log)
     n=$(grep -c '^| new' "$work/pr/c.md" || true); e=$(grep -c '^| same' "$work/pr/c.md" || true)
     if [ "$n $e" = "$2 $3" ]; then echo "ok    $1"
@@ -59,4 +59,11 @@ sed -i '1s/^/x = 1;\n\n/' a.cpp;                              expect "old copies
 git mv b.cpp e.cpp;                                           expect "file renamed" 0 0
 git mv b.cpp e.cpp; sed -i '3s/$/ x = 1;/' e.cpp;             expect "file renamed with an edit" 0 0
 sed -n 30,90p a.cpp > f.cpp; sed -i 30,90d a.cpp;             expect "block moved to a new file" 0 0
+sed -n 5,35p c.cpp > "my file.cpp";                           expect "copy in a file with a space" 1 0
+sed -n 5,35p c.cpp > é.cpp;                                   expect "copy in a file with an accent" 1 0
+sed -n 5,35p c.cpp | sed 's/, /,/g; s/;/ ;/g' > d.cpp;        expect "copy with other spacing" 1 0
+git mv b.cpp e.cpp; sed -i '60s/$/ x = 1;/' a.cpp;            expect "one copy renamed, the other edited" 0 0
+sed -n 5,35p c.cpp > $'b\n::error::no\n.cpp'
+sed -n 5,35p c.cpp > d.cpp;                                   expect "copy beside a hostile file name" 2 0
+if grep -q '^::error' "$work/pr/log"; then echo "FAIL  a file name wrote a workflow command"; fail=1; fi
 exit $fail

@@ -26,7 +26,7 @@ permissions:
 
 jobs:
   dup-check:
-    if: github.event_name == 'pull_request' || github.event_name == 'pull_request_target'
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     continue-on-error: true
@@ -50,16 +50,21 @@ jobs:
         run: |
           base=$(git merge-base HEAD "$BASE")
           git worktree add -q ../base "$base"
-          git diff -U0 --no-color "$base" HEAD > ../pr.diff
-      - name: Find duplicated blocks
+          git -c core.quotePath=false diff -U0 --no-color "$base" HEAD > ../pr.diff
+      # Outside the checkout, whose node_modules and .npmrc belong to the pull request.
+      - name: Install jscpd
+        working-directory: ${{ runner.temp }}
         env:
           JSCPD: jscpd@${{ inputs.jscpd-version }}
+        run: npm install --prefix "$RUNNER_TEMP/jscpd" --no-audit --no-fund --silent "$JSCPD"
+      - name: Find duplicated blocks
+        env:
           TOKENS: ${{ inputs.min-tokens }}
           LINES: ${{ inputs.max-lines }}
           SIZE: ${{ inputs.max-size }}
         run: |
           python3 - head base pr.diff comment.md \
-            npx -y "$JSCPD" --min-tokens "$TOKENS" --max-lines "$LINES" --max-size "$SIZE" <<'PY'
+            "$RUNNER_TEMP/jscpd/node_modules/.bin/jscpd" --min-tokens "$TOKENS" --max-lines "$LINES" --max-size "$SIZE" <<'PY'
           """Report the duplicated blocks a pull request writes. Fails only when the scan itself does.
 
           usage: dup-check.py HEAD_DIR BASE_DIR DIFF_FILE OUT_MD JSCPD_ARG...
@@ -92,10 +97,14 @@ jobs:
                       if body[0] > 0 or body[1] > 0:
                           body[0] -= line.startswith("-")
                           body[1] -= line.startswith("+")
+                      elif line.startswith("rename from "):
+                          old = line[12:].rstrip("\n")
+                      elif line.startswith("rename to "):
+                          files[line[10:].rstrip("\n")] = (old, [])
                       elif line.startswith("--- "):
-                          old = line[6:].rstrip("\n")
+                          old = line[6:].rstrip("\t\n")  # git puts a tab after a name with spaces
                       elif line.startswith("+++ "):
-                          name = line[6:].rstrip("\n")
+                          name = line[6:].rstrip("\t\n")
                           if line.startswith("+++ /dev/null"):
                               name = f"deleted {old}"
                           cur = files.setdefault(name, (old, []))[1]
@@ -106,12 +115,18 @@ jobs:
               return files
 
 
-          def squeeze(tree, name):
+          def squeeze(tree, name, start=1, stop=None):
+              """The text of a file, or of some of its lines, with every space gone."""
               try:
                   with open(os.path.join(tree, name), errors="replace") as f:
-                      return " ".join(f.read().split())
+                      return "".join("".join(f.readlines()[start - 1:stop]).split())
               except OSError:  # /dev/null: a file added or deleted by the diff
                   return ""
+
+
+          def plain(text, more=""):
+              """Escape a value for a workflow command."""
+              return re.sub(f"[%\r\n{more}]", lambda m: f"%{ord(m[0]):02X}", text)
 
 
           def touched(end, diff):
@@ -161,8 +176,9 @@ jobs:
                       base = clones(base_dir, jscpd)
                       before = [squeeze(base_dir, name) for name in {old for old, _ in diff.values()}]
                       after = [squeeze(head_dir, name) for name in diff]
-                  text = " ".join(d["fragment"].split())
-                  if sum(t.count(text) for t in after) <= sum(t.count(text) for t in before):
+                  # A block may start and end in the middle of a line: look at the lines between.
+                  texts = [squeeze(head_dir, e[0], e[1] + 1, e[2] - 1) for e, hit in zip(d["ends"], hits) if hit]
+                  if all(sum(t.count(x) for t in after) <= sum(t.count(x) for t in before) for x in texts):
                       continue  # moved here from another changed file, not written
                   here, there = d["ends"] if hits[0] else d["ends"][::-1]
                   if was_there(d, base, diff):
@@ -171,9 +187,11 @@ jobs:
                       what = "same edit in both"
                   else:
                       what = "new"
-                  rows.append(f"| {what} | {d['lines']} | `{here[0]}:{here[1]}-{here[2]}` | `{there[0]}:{there[1]}-{there[2]}` |")
-                  print(f"::warning file={here[0]},line={here[1]},endLine={here[2]},title=Duplicated code ({what})"
-                        f"::{d['lines']} lines also at {there[0]}:{there[1]}-{there[2]}")
+                  at, also = (f"{e[0]}:{e[1]}-{e[2]}" for e in (here, there))
+                  cells = (re.sub(r"[`|\r\n]", "?", x) for x in (at, also))
+                  rows.append(f"| {what} | {d['lines']} | " + " | ".join(f"`{x}`" for x in cells) + " |")
+                  print(f"::warning file={plain(here[0], ':,')},line={here[1]},endLine={here[2]},"
+                        f"title=Duplicated code ({what})::{d['lines']} lines also at {plain(also)}")
               text = MARK
               if rows:
                   text += (f"**Duplicate check:** {len(rows)} duplicated block(s) written by this PR. Share one copy, "
