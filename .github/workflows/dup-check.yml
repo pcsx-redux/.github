@@ -1,8 +1,8 @@
 name: Duplicate check
 
-# Reusable, advisory: reports jscpd clones that a pull request introduces on the
-# lines it adds. It never fails the calling workflow. The caller's .jscpd.json
-# (repository root) supplies the ignore list and thresholds.
+# Reusable, advisory: reports the jscpd clones a pull request writes. It never
+# fails the calling workflow. The caller's .jscpd.json (repository root) supplies
+# the ignore list; its globs need the **/ form.
 
 on:
   workflow_call:
@@ -26,10 +26,14 @@ permissions:
 
 jobs:
   dup-check:
-    if: github.event_name == 'pull_request' || github.event_name == 'pull_request_target'
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
     continue-on-error: true
+    # Per calling repository: a new push drops the scan of the one before it.
+    concurrency:
+      group: dup-check-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     steps:
       - name: Check out head
         uses: actions/checkout@v7
@@ -37,117 +41,178 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           path: head
           fetch-depth: 0
+          filter: blob:none
           submodules: false
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-      - name: Cache jscpd
-        uses: actions/cache@v6
-        with:
-          path: ~/.npm
-          key: jscpd-${{ inputs.jscpd-version }}
       - name: Base worktree and diff
         working-directory: head
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          base=$(git merge-base HEAD ${{ github.event.pull_request.base.sha }})
+          base=$(git merge-base HEAD "$BASE")
           git worktree add -q ../base "$base"
-          git diff -U0 --no-color "$base" HEAD > ../pr.diff
-      - name: Run jscpd on base and head
+          git -c core.quotePath=false diff -U0 --no-color "$base" HEAD > ../pr.diff
+      # Outside the checkout, whose node_modules and .npmrc belong to the pull request.
+      - name: Install jscpd
+        working-directory: ${{ runner.temp }}
+        env:
+          JSCPD: jscpd@${{ inputs.jscpd-version }}
+        run: npm install --prefix "$RUNNER_TEMP/jscpd" --no-audit --no-fund --silent "$JSCPD"
+      - name: Find duplicated blocks
+        env:
+          TOKENS: ${{ inputs.min-tokens }}
+          LINES: ${{ inputs.max-lines }}
+          SIZE: ${{ inputs.max-size }}
         run: |
-          for side in base head; do
-            ( cd $side && npx -y jscpd@${{ inputs.jscpd-version }} --min-tokens ${{ inputs.min-tokens }} \
-                --max-lines ${{ inputs.max-lines }} --max-size ${{ inputs.max-size }} \
-                --reporters json --output ../report-$side --gitignore --silent . ) || true
-          done
-      - name: Report new clones
-        run: |
-          python3 - report-base/jscpd-report.json report-head/jscpd-report.json pr.diff comment.md <<'PY'
-          #!/usr/bin/env python3
-          """Report jscpd clones in HEAD that are new relative to BASE and touch lines the PR added.
+          python3 - head base pr.diff comment.md \
+            "$RUNNER_TEMP/jscpd/node_modules/.bin/jscpd" --min-tokens "$TOKENS" --max-lines "$LINES" --max-size "$SIZE" <<'PY'
+          """Report the duplicated blocks a pull request writes. Fails only when the scan itself does.
 
-          usage: new-clones.py BASE_REPORT HEAD_REPORT DIFF_FILE OUT_MD
-          Exit status is always 0: the check is advisory.
+          usage: dup-check.py HEAD_DIR BASE_DIR DIFF_FILE OUT_MD JSCPD_ARG...
           """
-          import hashlib, json, re, sys
+          import json, os, re, subprocess, sys
 
-          def load(path):
-              try:
-                  with open(path) as f:
-                      return json.load(f).get("duplicates", [])
-              except (OSError, ValueError):
-                  return None
+          MARK = "<!-- dup-check -->\n"
 
-          def rel(name):
-              return name[2:] if name.startswith("./") else name
 
-          def key(dup):
-              # A clone is identified by its normalised fragment text, not by position, so an
-              # unrelated edit that shifts line numbers does not make an old clone look new.
-              frag = re.sub(r"\s+", " ", dup.get("fragment", "")).strip()
-              return hashlib.sha1(frag.encode()).hexdigest()
+          def clones(tree, args):
+              out = os.path.abspath(f"report-{os.path.basename(tree)}")
+              subprocess.run([*args, "--reporters", "json", "--output", out, "--gitignore", "--silent", "."],
+                             cwd=tree, stdout=subprocess.DEVNULL, check=True)
+              path = os.path.join(out, "jscpd-report.json")
+              if not os.path.exists(path):  # jscpd writes none when it finds no source file
+                  return []
+              with open(path) as f:
+                  found = json.load(f)["duplicates"]
+              for d in found:
+                  d["ends"] = [(re.sub(r"^\./", "", s["name"]), s["start"], s["end"])
+                               for s in (d["firstFile"], d["secondFile"])]
+              return found
 
-          def added_lines(diff_path):
-              added, cur = {}, None
-              with open(diff_path, errors="replace") as f:
+
+          def read_diff(path):
+              """Per head file: its base name and its hunks (base start, base count, head start, head count)."""
+              files, old, cur, body = {}, None, None, [0, 0]
+              with open(path, errors="replace") as f:
                   for line in f:
-                      if line.startswith("+++ "):
-                          p = line[4:].strip()
-                          cur = None if p == "/dev/null" else (p[2:] if p.startswith("b/") else p)
-                      elif line.startswith("@@") and cur:
-                          m = re.search(r"\+(\d+)(?:,(\d+))?", line)
-                          start, count = int(m.group(1)), int(m.group(2) or 1)
-                          if count:
-                              added.setdefault(cur, []).append((start, start + count - 1))
-              return added
+                      if body[0] > 0 or body[1] > 0:
+                          body[0] -= line.startswith("-")
+                          body[1] -= line.startswith("+")
+                      elif line.startswith("rename from "):
+                          old = line[12:].rstrip("\n")
+                      elif line.startswith("rename to "):
+                          files[line[10:].rstrip("\n")] = (old, [])
+                      elif line.startswith("--- "):
+                          old = line[6:].rstrip("\t\n")  # git puts a tab after a name with spaces
+                      elif line.startswith("+++ "):
+                          name = line[6:].rstrip("\t\n")
+                          if line.startswith("+++ /dev/null"):
+                              name = f"deleted {old}"
+                          cur = files.setdefault(name, (old, []))[1]
+                      elif m := re.match(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line):
+                          a, b, c, d = (int(x) if x else 1 for x in m.groups())
+                          body = [b, d]
+                          cur.append((a, b, c, d))
+              return files
 
-          def touches(frag, added):
-              for a, b in added.get(rel(frag["name"]), []):
-                  if a <= frag["end"] and b >= frag["start"]:
-                      return True
-              return False
+
+          def squeeze(tree, name, start=1, stop=None):
+              """The text of a file, or of some of its lines, with every space gone."""
+              try:
+                  with open(os.path.join(tree, name), errors="replace") as f:
+                      return "".join("".join(f.readlines()[start - 1:stop]).split())
+              except OSError:  # /dev/null: a file added or deleted by the diff
+                  return ""
+
+
+          def plain(text, more=""):
+              """Escape a value for a workflow command."""
+              return re.sub(f"[%\r\n{more}]", lambda m: f"%{ord(m[0]):02X}", text)
+
+
+          def written(end, diff):
+              """The runs of added lines inside a block."""
+              name, start, stop = end
+              return [(name, max(c, start), min(c + n - 1, stop)) for _, _, c, n in diff.get(name, ("", []))[1]
+                      if n and c <= stop and c + n > start]
+
+
+          def in_base(end, diff):
+              """The lines of the base this head block stands for."""
+              name, start, stop = end
+              old, hunks = diff.get(name, (name, []))
+
+              def back(line, last):
+                  shift = 0
+                  for a, b, c, n in hunks:
+                      a += not b  # a side without lines gives the line before the hunk
+                      c += not n
+                      if c <= line < c + n:
+                          return a + b - 1 if last else a
+                      if line >= c + n:
+                          shift = a + b - c - n
+                  return line + shift
+
+              return old, back(start, False), back(stop, True)
+
+
+          def was_there(dup, base, diff):
+              """True when the base already had this pair, even if its text was different."""
+              def same(x, y):
+                  shared = min(x[2], y[2]) - max(x[1], y[1]) + 1
+                  return x[0] == y[0] and shared > 0 and 2 * shared >= y[2] - y[1] + 1
+
+              a, b = (in_base(e, diff) for e in dup["ends"])
+              return any((same(p, a) and same(q, b)) or (same(p, b) and same(q, a))
+                         for p, q in (d["ends"] for d in base))
+
 
           def main():
-              base_path, head_path, diff_path, out_path = sys.argv[1:5]
-              head = load(head_path)
-              if head is None:
-                  print("::warning::duplicate check: no jscpd report for the PR head")
-                  return
-              base = load(base_path) or []
-              old = {key(d) for d in base}
-              added = added_lines(diff_path)
-              new = [d for d in head
-                     if key(d) not in old and (touches(d["firstFile"], added) or touches(d["secondFile"], added))]
-              new.sort(key=lambda d: -d["lines"])
-              rows = []
-              for d in new:
-                  a, b = d["firstFile"], d["secondFile"]
-                  if not touches(a, added):
-                      a, b = b, a
-                  an, bn = rel(a["name"]), rel(b["name"])
-                  rows.append(f"| {d['lines']} | `{an}:{a['start']}-{a['end']}` | `{bn}:{b['start']}-{b['end']}` |")
-                  for f, o, on in ((a, b, bn), (b, a, an)):
-                      if touches(f, added):
-                          print(f"::warning file={rel(f['name'])},line={f['start']},endLine={f['end']},"
-                                f"title=Duplicated code::{d['lines']} lines also at {on}:{o['start']}-{o['end']}")
-                          break
-              with open(out_path, "w") as f:
-                  f.write("<!-- dup-check -->\n")
-                  if rows:
-                      f.write(f"**Duplicate check:** this PR adds {len(rows)} new duplicated block(s). "
-                              "Advisory only; consider factoring them.\n\n"
-                              "| lines | here | also at |\n|---:|---|---|\n" + "\n".join(rows[:30]) + "\n")
-                      if len(rows) > 30:
-                          f.write(f"\n{len(rows) - 30} more not shown.\n")
+              head_dir, base_dir, diff_path, out_md, *jscpd = sys.argv[1:]
+              diff = read_diff(diff_path)
+              rows, base = [], None
+              for d in sorted(clones(head_dir, jscpd), key=lambda d: -d["lines"]):
+                  hits = [written(e, diff) for e in d["ends"]]
+                  if not any(hits):
+                      continue
+                  if base is None:  # most pull requests never get here, and pay for one scan
+                      base = clones(base_dir, jscpd)
+                      before = [squeeze(base_dir, name) for name in {old for old, _ in diff.values()}]
+                      after = [squeeze(head_dir, name) for name in diff]
+                  texts = filter(None, (squeeze(head_dir, *run) for run in hits[0] + hits[1]))
+                  if all(sum(t.count(x) for t in after) <= sum(t.count(x) for t in before) for x in texts):
+                      continue  # moved here from another changed file, not written
+                  here, there = d["ends"] if hits[0] else d["ends"][::-1]
+                  if was_there(d, base, diff):
+                      if not all(hits):
+                          continue
+                      what = "same edit in both"
                   else:
-                      f.write("**Duplicate check:** no new duplicated blocks in the changed lines.\n")
-              print(f"new clones touching changed lines: {len(rows)} (head total {len(head)}, base total {len(base)})")
+                      what = "new"
+                  at, also = (f"{e[0]}:{e[1]}-{e[2]}" for e in (here, there))
+                  cells = (re.sub(r"[`|\r\n]", "?", x) for x in (at, also))
+                  rows.append(f"| {what} | {d['lines']} | " + " | ".join(f"`{x}`" for x in cells) + " |")
+                  print(f"::warning file={plain(here[0], ':,')},line={here[1]},endLine={here[2]},"
+                        f"title=Duplicated code ({what})::{d['lines']} lines also at {plain(also)}")
+              text = MARK
+              if rows:
+                  text += (f"**Duplicate check:** {len(rows)} duplicated block(s) written by this PR. Share one copy, "
+                           "or say in a comment why two are better. This never blocks the build.\n\n"
+                           "| | lines | here | also at |\n|---|---:|---|---|\n" + "\n".join(rows[:30]) + "\n")
+                  if len(rows) > 30:
+                      text += f"\n{len(rows) - 30} more not shown.\n"
+              else:
+                  text += "**Duplicate check:** no duplicated blocks written by this PR.\n"
+              with open(out_md, "w") as f:
+                  f.write(text)
+              print(f"duplicated blocks written by this pull request: {len(rows)} ({'head and base' if base is not None else 'head only'} scanned)")
 
-          if __name__ == "__main__":
-              main()
+
+          main()
           PY
           cat comment.md >> "$GITHUB_STEP_SUMMARY"
+      # A pull request from a fork gets a read-only token: it has the annotations only.
       - name: Post or update the PR comment
-        continue-on-error: true
+        if: github.event.pull_request.head.repo.full_name == github.repository
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
@@ -155,9 +220,8 @@ jobs:
         run: |
           id=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
                  --jq '.[] | select(.body | startswith("<!-- dup-check -->")) | .id' | head -n 1)
-          new=$(grep -c '^| [0-9]' comment.md || true)
           if [ -n "$id" ]; then
             gh api -X PATCH "repos/$REPO/issues/comments/$id" -F body=@comment.md > /dev/null
-          elif [ "$new" -gt 0 ]; then
+          elif grep -q '^| [ns]' comment.md; then
             gh api "repos/$REPO/issues/$PR/comments" -F body=@comment.md > /dev/null
           fi
