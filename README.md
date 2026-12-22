@@ -11,7 +11,7 @@ name: Duplicate check
 
 on:
   pull_request:
-    paths-ignore: ["**/*.md", "**/*.po", "**/*.txt", "docs/**", "i18n/**"]
+    paths-ignore: ["**/*.md", "**/*.po", "**/*.txt", "**/*.png"]
 
 permissions:
   contents: read
