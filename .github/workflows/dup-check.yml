@@ -129,9 +129,11 @@ jobs:
               return re.sub(f"[%\r\n{more}]", lambda m: f"%{ord(m[0]):02X}", text)
 
 
-          def touched(end, diff):
+          def written(end, diff):
+              """The runs of added lines inside a block."""
               name, start, stop = end
-              return any(n and c <= stop and c + n > start for _, _, c, n in diff.get(name, ("", []))[1])
+              return [(name, max(c, start), min(c + n - 1, stop)) for _, _, c, n in diff.get(name, ("", []))[1]
+                      if n and c <= stop and c + n > start]
 
 
           def in_base(end, diff):
@@ -169,15 +171,14 @@ jobs:
               diff = read_diff(diff_path)
               rows, base = [], None
               for d in sorted(clones(head_dir, jscpd), key=lambda d: -d["lines"]):
-                  hits = [touched(e, diff) for e in d["ends"]]
+                  hits = [written(e, diff) for e in d["ends"]]
                   if not any(hits):
                       continue
                   if base is None:  # most pull requests never get here, and pay for one scan
                       base = clones(base_dir, jscpd)
                       before = [squeeze(base_dir, name) for name in {old for old, _ in diff.values()}]
                       after = [squeeze(head_dir, name) for name in diff]
-                  # A block may start and end in the middle of a line: look at the lines between.
-                  texts = [squeeze(head_dir, e[0], e[1] + 1, e[2] - 1) for e, hit in zip(d["ends"], hits) if hit]
+                  texts = filter(None, (squeeze(head_dir, *run) for run in hits[0] + hits[1]))
                   if all(sum(t.count(x) for t in after) <= sum(t.count(x) for t in before) for x in texts):
                       continue  # moved here from another changed file, not written
                   here, there = d["ends"] if hits[0] else d["ends"][::-1]

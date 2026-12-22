@@ -66,4 +66,5 @@ git mv b.cpp e.cpp; sed -i '60s/$/ x = 1;/' a.cpp;            expect "one copy r
 sed -n 5,35p c.cpp > $'b\n::error::no\n.cpp'
 sed -n 5,35p c.cpp > d.cpp;                                   expect "copy beside a hostile file name" 2 0
 if grep -q '^::error' "$work/pr/log"; then echo "FAIL  a file name wrote a workflow command"; fail=1; fi
+sed -i '41s/^/ x = 1;\n/' a.cpp b.cpp;                          expect "same line added at the top of both copies" 0 1
 exit $fail
