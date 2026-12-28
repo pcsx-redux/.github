@@ -10,6 +10,14 @@ on:
         description: Files to leave out, as an extended regular expression on their paths
         type: string
         default: ""
+      only:
+        description: The files to open, where all of them take too long, as an extended regular expression
+        type: string
+        default: ""
+      jobs:
+        description: How many files to open at a time, one per processor by default
+        type: string
+        default: ""
       packages:
         description: Ubuntu packages to install first
         type: string
@@ -64,6 +72,8 @@ jobs:
       - name: Open every file
         env:
           IGNORE: ${{ inputs.ignore }}
+          ONLY: ${{ inputs.only }}
+          JOBS: ${{ inputs.jobs }}
         run: |
           # The arguments an editor passes, --query-driver above all, come from the VS Code settings.
           args=()
@@ -84,10 +94,14 @@ jobs:
           }
           export -f open_file
           git ls-files -z -- '*.c' '*.cc' '*.cpp' '*.cxx' '*.h' '*.hh' '*.hpp' '*.hxx' > "$RUNNER_TEMP/files"
+          if [ -n "$ONLY" ]; then
+            grep -zE -- "$ONLY" "$RUNNER_TEMP/files" > "$RUNNER_TEMP/kept" || true
+            mv "$RUNNER_TEMP/kept" "$RUNNER_TEMP/files"
+          fi
           if [ -n "$IGNORE" ]; then
             grep -zvE -- "$IGNORE" "$RUNNER_TEMP/files" > "$RUNNER_TEMP/kept" || true
             mv "$RUNNER_TEMP/kept" "$RUNNER_TEMP/files"
           fi
           echo "$(tr -cd '\0' < "$RUNNER_TEMP/files" | wc -c) files"
           [ -s "$RUNNER_TEMP/files" ]
-          xargs -0 -a "$RUNNER_TEMP/files" -P "$(nproc)" -I{} bash -c 'open_file "$@"' _ {} "${args[@]}"
+          xargs -0 -a "$RUNNER_TEMP/files" -P "${JOBS:-$(nproc)}" -I{} bash -c 'open_file "$@"' _ {} "${args[@]}"

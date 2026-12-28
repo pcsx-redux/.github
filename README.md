@@ -54,6 +54,6 @@ jobs:
       mips: true
 ```
 
-All inputs are optional: `mips` installs a MIPS compiler, `packages` other Ubuntu packages, `prepare` runs commands first, for headers the build generates, and `ignore` leaves files out by a regular expression. Ubuntu has no `g++-multilib` beside a MIPS compiler; for the headers of 32-bit PC programs, `libc6-dev-i386` is enough.
+All inputs are optional: `mips` installs a MIPS compiler, `packages` other Ubuntu packages, `prepare` runs commands first, for headers the build generates, `ignore` leaves files out by a regular expression, and `only` picks the ones to open in a repository too large for all. `jobs` is how many clangd run at a time, for files that take a lot of memory. Ubuntu has no `g++-multilib` beside a MIPS compiler; for the headers of 32-bit PC programs, `libc6-dev-i386` is enough.
 
 `test/clangd.sh` runs it on small made-up repositories, with the `clangd` on `PATH`. Run it after any change to the workflow.
