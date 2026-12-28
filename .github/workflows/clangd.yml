@@ -50,6 +50,7 @@ jobs:
           PACKAGES: ${{ inputs.packages }} ${{ inputs.mips && 'g++-mipsel-linux-gnu' || '' }}
           MIPS: ${{ inputs.mips }}
         run: |
+          set -f
           sudo apt-get update -qq
           sudo apt-get install -y -qq $PACKAGES
           if [ "$MIPS" = true ]; then
@@ -67,24 +68,26 @@ jobs:
           # The arguments an editor passes, --query-driver above all, come from the VS Code settings.
           args=()
           if [ -f .vscode/settings.json ]; then
-            mapfile -t args < <(jq -r '."clangd.arguments"[]?' .vscode/settings.json)
+            # Plain JSON only: jq stops here at the comments VS Code allows.
+            jq -r '."clangd.arguments"[]?' .vscode/settings.json > "$RUNNER_TEMP/args"
+            if grep -F '${' "$RUNNER_TEMP/args"; then echo "clangd.arguments has a variable, which only VS Code knows"; exit 1; fi
+            mapfile -t args < "$RUNNER_TEMP/args"
           fi
           open_file() {
-            local file=$1 out errors; shift
-            # Its exit code also counts refactorings that do not apply, so look for the errors it names.
-            out=$(timeout 300 clangd "$@" --check-locations=0 --check="$PWD/$file" 2>&1) || true
-            errors=$(grep -E '^E\[[0-9:.]+\] \[' <<< "$out" || true)
-            grep -q 'Building AST' <<< "$out" || errors=${errors:-$(tail -n 5 <<< "$out")}
-            [ -z "$errors" ] && return
-            printf '%s\n%s\n' "$file" "$errors"
+            local file=$1 out errors rc=0; shift
+            # With locations to try, the exit code would also count refactorings that do not apply.
+            out=$(timeout 300 clangd "$@" --check-locations=0 --check="$PWD/$file" 2>&1) || rc=$?
+            errors=$(grep -E '^E\[[0-9:.]+\] (\[|config error)' <<< "$out" || true)
+            if [ $rc = 0 ] && ! grep -q 'config error' <<< "$errors"; then return; fi
+            printf '%s: exit code %s\n%s\n' "$file" "$rc" "${errors:-$(tail -n 5 <<< "$out")}"
             return 1
           }
           export -f open_file
-          git -c core.quotePath=false ls-files -- '*.c' '*.cc' '*.cpp' '*.cxx' '*.h' '*.hh' '*.hpp' '*.hxx' > "$RUNNER_TEMP/files"
+          git ls-files -z -- '*.c' '*.cc' '*.cpp' '*.cxx' '*.h' '*.hh' '*.hpp' '*.hxx' > "$RUNNER_TEMP/files"
           if [ -n "$IGNORE" ]; then
-            grep -vE -- "$IGNORE" "$RUNNER_TEMP/files" > "$RUNNER_TEMP/kept" || true
+            grep -zvE -- "$IGNORE" "$RUNNER_TEMP/files" > "$RUNNER_TEMP/kept" || true
             mv "$RUNNER_TEMP/kept" "$RUNNER_TEMP/files"
           fi
-          echo "$(wc -l < "$RUNNER_TEMP/files") files"
+          echo "$(tr -cd '\0' < "$RUNNER_TEMP/files" | wc -c) files"
           [ -s "$RUNNER_TEMP/files" ]
-          xargs -a "$RUNNER_TEMP/files" -d '\n' -P "$(nproc)" -I{} bash -c 'open_file "$@"' _ {} "${args[@]}"
+          xargs -0 -a "$RUNNER_TEMP/files" -P "$(nproc)" -I{} bash -c 'open_file "$@"' _ {} "${args[@]}"

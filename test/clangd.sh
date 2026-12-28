@@ -38,4 +38,19 @@ expect "the same, set right" pass "5 files"
 mkdir .vscode; echo '{ "clangd.arguments": ["--no-such-flag"] }' > .vscode/settings.json
 expect "the arguments from .vscode are passed" fail "no-such-flag"
 
+rm -r .vscode
+echo '[]' > .clangd
+expect "a broken .clangd" fail "config error"
+printf 'If:\n  PathMatch: .*\\.h\nCompileFlags:\n  Add: [-xc++-header]\n' > .clangd
+cp good.cpp 'a"quote.cpp'
+expect "a quote in a name" pass "6 files"
+mkdir .vscode; echo '{ "clangd.arguments": ["--query-driver=${workspaceFolder}/x"] }' > .vscode/settings.json
+expect "a variable in the arguments" fail "only VS Code knows"
+echo '{ // comment' > .vscode/settings.json
+expect "settings jq cannot read" fail "parse error"
+rm -r .vscode; mkdir "$work/bin"
+printf '#!/bin/bash\necho "I[1] Building AST"; kill -SEGV $$\n' > "$work/bin/clangd"; chmod +x "$work/bin/clangd"
+PATH=$work/bin:$PATH
+expect "clangd stops half way" fail "exit code 139"
+
 exit $fail
