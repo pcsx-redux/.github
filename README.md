@@ -31,3 +31,29 @@ Ignore lists come from the calling repository's `.jscpd.json`. The globs need a 
 ```
 
 `test/dup-check.sh` runs the check on small made-up pull requests. Run it after any change to the workflow.
+
+## clangd
+
+`clangd.yml` opens every C and C++ file of a repository with a pinned clangd, from a fresh clone with its submodules, and fails when one has an error. That is what someone sees who clones the repository and opens it in an editor. The flags come from the repository's `compile_flags.txt` and `.clangd`, and clangd's arguments from its `.vscode/settings.json`.
+
+```yaml
+name: clangd
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  clangd:
+    uses: pcsx-redux/.github/.github/workflows/clangd.yml@<commit>
+    with:
+      mips: true
+```
+
+All inputs are optional: `mips` installs a MIPS compiler, `packages` other Ubuntu packages, `prepare` runs commands first, for headers the build generates, and `ignore` leaves files out by a regular expression.
+
+`test/clangd.sh` runs it on small made-up repositories, with the `clangd` on `PATH`. Run it after any change to the workflow.
