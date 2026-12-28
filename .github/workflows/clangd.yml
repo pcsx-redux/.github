@@ -1,0 +1,93 @@
+name: clangd
+
+# Reusable: opens every C and C++ file of the calling repository as an editor would, from a fresh
+# clone with its submodules, and fails when clangd finds an error in one of them.
+
+on:
+  workflow_call:
+    inputs:
+      ignore:
+        description: Files to leave out, as an extended regular expression on their paths
+        type: string
+        default: ""
+      packages:
+        description: Ubuntu packages to install first
+        type: string
+        default: ""
+      mips:
+        description: Install a MIPS compiler, and call it mipsel-none-elf-gcc and -g++ as well
+        type: boolean
+        default: false
+      prepare:
+        description: Commands to run first, for headers the build generates
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  clangd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CLANGD_URL: https://github.com/clangd/clangd/releases/download/23.1.0/clangd-linux-23.1.0.zip
+      CLANGD_SHA256: e53b1a96196095faedb7642cf64964f7fb9ad4a0c1f00dd2c172a3d9dcbafdfd
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Install clangd
+        run: |
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/clangd.zip" "$CLANGD_URL"
+          echo "$CLANGD_SHA256  $RUNNER_TEMP/clangd.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/clangd.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/clangd_23.1.0/bin" >> "$GITHUB_PATH"
+      - name: Install packages
+        if: inputs.packages != '' || inputs.mips
+        env:
+          PACKAGES: ${{ inputs.packages }} ${{ inputs.mips && 'g++-mipsel-linux-gnu' || '' }}
+          MIPS: ${{ inputs.mips }}
+        run: |
+          set -f
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq $PACKAGES
+          if [ "$MIPS" = true ]; then
+            for tool in gcc g++; do sudo ln -s "/usr/bin/mipsel-linux-gnu-$tool" "/usr/local/bin/mipsel-none-elf-$tool"; done
+          fi
+      - name: Prepare
+        if: inputs.prepare != ''
+        env:
+          PREPARE: ${{ inputs.prepare }}
+        run: bash -e -c "$PREPARE"
+      - name: Open every file
+        env:
+          IGNORE: ${{ inputs.ignore }}
+        run: |
+          # The arguments an editor passes, --query-driver above all, come from the VS Code settings.
+          args=()
+          if [ -f .vscode/settings.json ]; then
+            # Plain JSON only: jq stops here at the comments VS Code allows.
+            jq -r '."clangd.arguments"[]?' .vscode/settings.json > "$RUNNER_TEMP/args"
+            if grep -F '${' "$RUNNER_TEMP/args"; then echo "clangd.arguments has a variable, which only VS Code knows"; exit 1; fi
+            mapfile -t args < "$RUNNER_TEMP/args"
+          fi
+          open_file() {
+            local file=$1 out errors rc=0; shift
+            # With locations to try, the exit code would also count refactorings that do not apply.
+            out=$(timeout 300 clangd "$@" --check-locations=0 --check="$PWD/$file" 2>&1) || rc=$?
+            errors=$(grep -E '^E\[[0-9:.]+\] (\[|config error)' <<< "$out" || true)
+            if [ $rc = 0 ] && ! grep -q 'config error' <<< "$errors"; then return; fi
+            printf '%s: exit code %s\n%s\n' "$file" "$rc" "${errors:-$(tail -n 5 <<< "$out")}"
+            return 1
+          }
+          export -f open_file
+          git ls-files -z -- '*.c' '*.cc' '*.cpp' '*.cxx' '*.h' '*.hh' '*.hpp' '*.hxx' > "$RUNNER_TEMP/files"
+          if [ -n "$IGNORE" ]; then
+            grep -zvE -- "$IGNORE" "$RUNNER_TEMP/files" > "$RUNNER_TEMP/kept" || true
+            mv "$RUNNER_TEMP/kept" "$RUNNER_TEMP/files"
+          fi
+          echo "$(tr -cd '\0' < "$RUNNER_TEMP/files" | wc -c) files"
+          [ -s "$RUNNER_TEMP/files" ]
+          xargs -0 -a "$RUNNER_TEMP/files" -P "$(nproc)" -I{} bash -c 'open_file "$@"' _ {} "${args[@]}"
